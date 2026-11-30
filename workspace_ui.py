@@ -18,7 +18,7 @@ SUBTITLES = ("选择已保存的 .lay 文件，读取数据集和时间步。",
 class WorkspaceUI:
     def build(self):
         r = self.root
-        r.title("Tecplot 双格式导出工具")
+        r.title("Tecplot 双格式导出工具 · v1.0.2")
         r.geometry(f"{min(1150, r.winfo_screenwidth()-32)}x{min(800, r.winfo_screenheight()-80)}")
         r.minsize(min(800,r.winfo_screenwidth()-32), min(530,r.winfo_screenheight()-80))
         styles(r)
