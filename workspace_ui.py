@@ -179,7 +179,7 @@ class WorkspaceUI:
         meta_label = ttk.Label(box,textvariable=self.meta,style="Muted.TLabel",justify="left")
         meta_label.pack(fill="x",anchor="w")
         box.bind("<Configure>", lambda e: meta_label.configure(wraplength=max(150,e.width-40)))
-        self.reload_button = self.register(ttk.Button(box,text="重新读取",command=self.load_layout))
+        self.reload_button = self.register(ttk.Button(box,text="重新读取",command=lambda: self.load_layout(refresh=True)))
 
     def format_page(self,p):
         selector = self.card(p)

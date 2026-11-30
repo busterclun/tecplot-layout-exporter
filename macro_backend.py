@@ -2,6 +2,7 @@
 import ctypes
 from contextlib import contextmanager
 import os
+import re
 import subprocess
 import tempfile
 import time
@@ -64,23 +65,63 @@ def session_macro(layout):
         "$!IF |ss| > 1", "$!EXPORTSETUP USESUPERSAMPLEANTIALIASING=YES SUPERSAMPLEFACTOR=|ss|",
         "$!ELSE", "$!EXPORTSETUP USESUPERSAMPLEANTIALIASING=NO", "$!ENDIF",
         "$!LOOP |count|", "$!VARSET |FRAMEINDEX| = |LOOP|",
-        extend('QUERY.FILEEXISTS "quit" STOPNOW'), '$!IF "|STOPNOW|" == "YES"',
-        '$!IF "|EXPORTISRECORDING|" == "YES"', "$!EXPORTFINISH", "$!ENDIF",
-        "$!QUIT", "$!ENDIF",
+        extend('QUERY.FILEEXISTS "stop|REQ%d|" STOPNOW'), '$!IF "|STOPNOW|" == "YES"',
+        "$!BREAK", "$!ENDIF",
         "$!VARSET |TINDEX| = (|first| + (|FRAMEINDEX| - 1) * |stride|)",
         extend("SET.CURTIMESTEP |TINDEX%d|", "extend time mcr"),
         '$!IF "|fmt|" == "MP4"', "$!IF |FRAMEINDEX| == 1", "$!EXPORTSTART",
         "$!ELSE", "$!EXPORTNEXTFRAME", "$!ENDIF", "$!ELSE",
         '$!EXPORTSETUP EXPORTFNAME="|dest|/frame_|FRAMEINDEX%06d|.png"', "$!EXPORT",
         "$!ENDIF", append("progress|REQ%d|.txt", "|FRAMEINDEX%d|"),
-        "$!ENDLOOP", '$!IF "|fmt|" == "MP4"', "$!EXPORTFINISH", "$!ENDIF",
+        "$!ENDLOOP", '$!IF "|EXPORTISRECORDING|" == "YES"', "$!EXPORTFINISH", "$!ENDIF",
         append("done|REQ%d|", "1"), "$!ENDLOOP",
     ]
     return "\n".join(lines) + "\n"
 
 
+def fluent_files(raw):
+    if raw.count(b"'Fluent Data Loader'") != 1 or raw.lower().count(b'$!readdataset') != 1:
+        return None
+    pattern = rb'("MultipleCaseAndData"\s+"FILELIST_Files"\s+)"(\d+)"((?:\s+"[^"\r\n]+\.(?:cas|dat)(?:\.h5)?")+)'
+    match = re.search(pattern, raw, re.I)
+    if not match:
+        return None
+    paths = re.findall(rb'"([^"]+)"', match[3])
+    if len(paths) != int(match[2]) or len(paths) % 2 or any(
+        not re.search(rb'\.cas(?:\.h5)?$', a, re.I) or not re.search(rb'\.dat(?:\.h5)?$', b, re.I)
+        for a, b in zip(paths[::2], paths[1::2])
+    ):
+        return None
+    return match, paths
+
+
+def fluent_range_layout(layout, count, indices):
+    """Keep relative references valid by placing the disposable copy beside its source."""
+    raw = layout.read_bytes()
+    parsed = fluent_files(raw)
+    if not parsed:
+        return None
+    match, paths = parsed
+    if len(paths) != count * 2:
+        return None
+    chosen = [path for i in indices for path in paths[2*i:2*i+2]]
+    replacement = match[1] + b'"' + str(len(chosen)).encode() + b'"'
+    replacement += b''.join(b' "' + path + b'"' for path in chosen)
+    try:
+        tmp = tempfile.NamedTemporaryFile(prefix=".tec_range_", suffix=".lay", dir=layout.parent, delete=False)
+    except PermissionError:
+        return None
+    try:
+        with tmp:
+            tmp.write(raw[:match.start()] + replacement + raw[match.end():])
+    except BaseException:
+        Path(tmp.name).unlink(missing_ok=True)
+        raise
+    return Path(tmp.name)
+
+
 class MacroSession:
-    def __init__(self, source, cancel):
+    def __init__(self, source, cancel, expected=None, indices=None):
         self.exe = Path(source["exe"]).resolve(strict=True)
         self.layout = Path(source["layout"]).resolve(strict=True)
         self.layout_stamp = self.layout.stat().st_mtime_ns
@@ -91,8 +132,12 @@ class MacroSession:
         self.work = Path(self.temp.name)
         self.request = 0
         self.proc = None
+        self.range_layout = None
+        self.local_steps = None
         try:
-            (self.work / "session.mcr").write_text(session_macro(self.layout), encoding="utf-8")
+            if expected and len(indices) < len(expected["times"]):
+                self.range_layout = fluent_range_layout(self.layout, len(expected["times"]), indices)
+            (self.work / "session.mcr").write_text(session_macro(self.range_layout or self.layout), encoding="utf-8")
             self.proc = subprocess.Popen(
                 [str(self.exe), "-b", "session.mcr"], cwd=self.work,
                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
@@ -107,13 +152,17 @@ class MacroSession:
                 raise RuntimeError("Tecplot 返回的时间步数量不完整。")
             self.info = dict(title=rows[0], times=times, layout=str(self.layout),
                              version=version_of(self.exe), identity=str(self.layout))
+            if self.range_layout:
+                if times != [expected["times"][i] for i in indices] or rows[0] != expected["title"]:
+                    raise ValueError("所选源文件的时间与已读取的布局不一致，请重新读取布局。")
+                self.local_steps = {index: pos for pos, index in enumerate(indices)}
+                self.info = expected
         except BaseException:
             self.close()
             raise
 
-    def check(self):
-        if self.cancel.is_set():
-            (self.work / "quit").touch()
+    def check(self, allow_cancel=True):
+        if allow_cancel and self.cancel.is_set():
             raise Cancelled("宏任务已停止。")
         if self.proc.poll() is not None:
             log = self.work / "batch.log"
@@ -135,10 +184,13 @@ class MacroSession:
         return self.info
 
     @contextmanager
-    def parallel_copy(self):
+    def parallel_copy(self, indices=None):
         if self.layout.stat().st_mtime_ns != self.layout_stamp:
             raise ValueError("布局文件已被修改。")
-        other = MacroSession({"exe":self.exe, "layout":self.layout}, self.cancel)
+        if indices is None:
+            indices = self.local_steps
+        other = MacroSession({"exe":self.exe, "layout":self.layout}, self.cancel,
+                             self.info if indices is not None else None, indices)
         try:
             if other.info != self.info or self.layout.stat().st_mtime_ns != self.layout_stamp:
                 raise ValueError("两个会话读取的布局或时间序列不同。")
@@ -151,7 +203,9 @@ class MacroSession:
         self.request += 1
         n = self.request
         video = kind == "MP4"
-        values = (kind, indices[0] + 1, opts.step, len(indices),
+        steps = [self.local_steps[i] for i in indices] if self.local_steps else indices
+        stride = steps[1] - steps[0] if len(steps) > 1 else 1
+        values = (kind, steps[0] + 1, stride, len(indices),
                   opts.video_width if video else opts.png_width, opts.fps if video else 15,
                   opts.video_ss if video else opts.png_ss, REGIONS[opts.region][0], dest.as_posix())
         with (self.work / f"job{n}.txt").open("x", encoding="utf-8") as job:
@@ -162,7 +216,9 @@ class MacroSession:
         marks = self.work / f"progress{n}.txt"
         offset = 0
         while not (self.work / f"done{n}").exists():
-            self.check()
+            if self.cancel.is_set():
+                (self.work / f"stop{n}").touch(exist_ok=True)
+            self.check(allow_cancel=False)
             if marks.exists():
                 with marks.open("rb") as stream:
                     stream.seek(offset)
@@ -172,6 +228,7 @@ class MacroSession:
                     offset += end
                     progress(int(block[:end].splitlines()[-1]))
             time.sleep(.15)
+        self.check()
         progress(len(indices))
 
     def close(self):
@@ -183,3 +240,5 @@ class MacroSession:
                 self.proc.terminate()  # Only this private -b process, never the user's GUI.
                 self.proc.wait()
         self.temp.cleanup()
+        if self.range_layout:
+            self.range_layout.unlink(missing_ok=True)

@@ -199,7 +199,7 @@ class Window(WorkspaceUI):
         self.status.set(text)
         self.preview()
 
-    def load_layout(self):
+    def load_layout(self, refresh=False):
         if self.closing:
             return
         if self.proc and self.proc.is_alive():
@@ -207,12 +207,13 @@ class Window(WorkspaceUI):
                 self.pipe.send(("close",{}))
                 self.disconnecting = True
             self.working("正在关闭上一次读取的布局…")
-            self.root.after(150,self.load_layout)
+            self.root.after(150,self.load_layout,refresh)
             return
         try:
             src = {k:self.fields[k].get() for k in ("exe","layout")}
             if not all(Path(path).is_file() for path in src.values()):
                 raise ValueError("请选择有效的 tec360.exe 和 .lay 文件。")
+            src["refresh"] = refresh
             self.set_info(None)
             self.reload_button.pack_forget()
             self.disconnecting = False
@@ -298,6 +299,8 @@ class Window(WorkspaceUI):
                           f"{len(ts)} 个时间步    ·    {ts[0]:g} ～ {ts[-1]:g}\n{value['layout']}")
             self.reload_button.pack(anchor="w",pady=(10,0))
             self.idle(f"布局已就绪，共 {len(ts)} 个时间步。")
+        elif event=="stopped":
+            self.idle("已停止，可重新选择时间步继续导出。")
         elif event=="checked":
             self.source_state.set("布局已就绪")
             self.checked(*value)

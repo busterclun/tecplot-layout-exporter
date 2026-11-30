@@ -181,7 +181,7 @@ def export(session, expected, opts, granted, cancel, notify, recover):
             if opts.parallel and len(destinations) == 2 and hasattr(session, "parallel_copy"):
                 notify("message", "正在为 PNG 加载第二个 Tecplot 进程…")
                 try:
-                    other = locks.enter_context(session.parallel_copy())
+                    other = locks.enter_context(session.parallel_copy(indices))
                 except Cancelled:
                     stopped = True
                 except Exception as exc:

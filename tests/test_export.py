@@ -166,6 +166,29 @@ $!SAVELAYOUT "sample.lay"
         o = dataclasses.replace(self.opts, start=.125, end=.125)
         self.assertEqual(self.run_export(o)["status"], "完成")
 
+    def test_stop_then_change_range_keeps_loaded_session(self):
+        pid = self.session.proc.pid
+        def stop_on_request():
+            ready = self.session.work / "job1.ready"
+            for _ in range(500):
+                if ready.exists():
+                    self.cancel.set()
+                    return
+                threading.Event().wait(.01)
+        stage = self.base / "interrupted"
+        stage.mkdir()
+        stop = threading.Thread(target=stop_on_request)
+        stop.start()
+        try:
+            with self.assertRaises(Cancelled):
+                self.session.render("PNG", self.opts, [0, 1, 2], stage, lambda n: None)
+        finally:
+            stop.join()
+        self.cancel.clear()
+        changed = dataclasses.replace(self.opts, start=.91, end=.91)
+        self.assertEqual(self.run_export(changed)["status"], "完成")
+        self.assertEqual(self.session.proc.pid, pid)
+
     def test_parallel_renderers(self):
         from unittest.mock import patch
         render = MacroSession.render
