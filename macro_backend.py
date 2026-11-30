@@ -125,6 +125,8 @@ class MacroSession:
                     if "has no transient data" in tail:
                         raise ValueError("活动绘图框没有瞬态数据。请在 Tecplot 中检查数据集的 Strand 和 Solution Times。")
                     errors = tail.find("Error:")
+                    if "read error while reading" in tail.lower():
+                        detail = "读取源数据时发生错误。请确认硬盘已恢复为原盘符，且布局引用的数据可读，再点「开始导出」重试。"
                     detail += "\n" + (tail[errors:] if errors >= 0 else tail)
             raise RuntimeError(f"Tecplot 批处理已退出 ({self.proc.returncode})。{detail}")
 

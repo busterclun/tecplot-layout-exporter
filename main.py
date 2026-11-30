@@ -299,6 +299,7 @@ class Window(WorkspaceUI):
             self.reload_button.pack(anchor="w",pady=(10,0))
             self.idle(f"布局已就绪，共 {len(ts)} 个时间步。")
         elif event=="checked":
+            self.source_state.set("布局已就绪")
             self.checked(*value)
         elif event=="execution":
             self.parallel_run = value["parallel"]
@@ -333,12 +334,15 @@ class Window(WorkspaceUI):
                 self.bar.configure(value=100)
                 self.action.animate("success")
             elif value["errors"] and not self.closing:
+                self.source_state.set("等待重试")
                 messagebox.showwarning(status,"\n".join(value["errors"]),parent=self.root)
         elif event in ("fatal","error"):
             if event=="fatal":
                 self.set_info(None)
                 self.source_state.set("未读取布局")
                 self.reload_button.pack_forget()
+            elif self.info:
+                self.source_state.set("等待重试")
             self.idle(value.splitlines()[0])
             if not self.closing and not (self.cancel and self.cancel.is_set()):
                 messagebox.showwarning("任务提示",value,parent=self.root)

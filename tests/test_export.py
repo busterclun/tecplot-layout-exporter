@@ -1,6 +1,7 @@
 """Windows integration tests. Set TECPLOT_EXE to the installed tec360.exe."""
 import dataclasses
 import hashlib
+import multiprocessing as mp
 import os
 import shutil
 import subprocess
@@ -11,11 +12,13 @@ import unittest
 from pathlib import Path
 
 from PIL import Image
+import psutil
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from model import Cancelled, Options
 from macro_backend import MacroSession
 from export_job import export, preflight
+from worker import serve
 
 
 def digest(p):
@@ -33,6 +36,56 @@ class Validation(unittest.TestCase):
                 dataclasses.replace(opts, **kwargs).selection([0, .1, 1])
         with self.assertRaises(ValueError):
             opts.selection([])
+
+
+@unittest.skipUnless(os.environ.get("TECPLOT_EXE") or shutil.which("tec360.exe"), "requires Tecplot 360")
+class RetryAfterDisconnect(unittest.TestCase):
+    def test_missing_layout_then_reconnected_drive(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            layout = base / "wave.lay"
+            for file in (Path(__file__).resolve().parents[1] / "examples").iterdir():
+                shutil.copy2(file, base / file.name)
+            ctx = mp.get_context("spawn")
+            ui, child = ctx.Pipe()
+            cancel = ctx.Event()
+            proc = ctx.Process(target=serve,args=(child,dict(layout=str(layout),
+                exe=os.environ.get("TECPLOT_EXE") or shutil.which("tec360.exe")),cancel))
+            proc.start()
+            child.close()
+            def receive():
+                while ui.poll(60):
+                    event,value = ui.recv()
+                    if event not in ("message","execution","progress","log"):
+                        return event,value
+                self.fail("worker did not respond")
+            try:
+                self.assertEqual(receive()[0],"ready")
+                renderer, = [p for p in psutil.Process(proc.pid).children() if p.name().lower()=="tec360.exe"]
+                renderer.terminate()
+                renderer.wait(10)
+                missing = layout.with_suffix(".offline")
+                layout.rename(missing)
+                o = Options(str(base/"out"),start=.2,end=.4,video_width=320,png_width=408,parallel=True)
+                payload = {"options":dataclasses.asdict(o)}
+                ui.send(("check",payload))
+                self.assertEqual(receive()[0],"error")
+                missing.rename(layout)
+                ui.send(("check",payload))
+                self.assertEqual(receive(),("checked",({},False)))
+                ui.send(("run",dict(payload,overwrite={})))
+                event,result = receive()
+                self.assertEqual(event,"result")
+                self.assertEqual(result["status"],"完成",result)
+                self.assertTrue(o.target("MP4").is_file())
+                self.assertEqual(len(list(o.target("PNG").parent.glob("*.png"))),3)
+            finally:
+                ui.send(("close",{}))
+                proc.join(10)
+                ui.close()
+                if proc.is_alive():
+                    proc.terminate()
+                    proc.join()
 
 
 @unittest.skipUnless(os.environ.get("TECPLOT_EXE") or shutil.which("tec360.exe"), "requires Tecplot 360")

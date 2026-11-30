@@ -29,37 +29,51 @@ def serve(pipe, source, cancel):
                         pass
                 os._exit(0)
 
-    def recover(current, expected):
+    def release_session():
         nonlocal session
-        if current.proc.poll() is not None:
-            current.close()
+        if session is not None:
+            session.close()
+            session = None
+
+    def ensure_session():
+        nonlocal session
+        if session is None or session.proc.poll() is not None:
+            release_session()
+            send("message", "正在从原路径重新读取布局和数据…")
             session = MacroSession(source, cancel)
-        if session.snapshot() != expected:
-            raise ValueError("布局已变化，请重新读取。")
+        if session.layout_stamp != layout_stamp or session.snapshot() != expected:
+            raise ValueError("布局或时间序列已变化，请返回「读取布局」重新确认导出范围。")
         return session
+
+    def recover(_current, _expected):
+        return ensure_session()
 
     try:
         threading.Thread(target=watch, daemon=True).start()
         session = MacroSession(source, cancel)
-        send("ready", session.info)
+        expected = session.info
+        layout_stamp = session.layout_stamp
+        send("ready", expected)
         while True:
             action, payload = pipe.recv()
             if action == "close":
                 break
             try:
                 opts = Options(**payload["options"])
+                ensure_session()
                 if action == "check":
-                    if session.snapshot() != session.info:
-                        raise ValueError("布局内容已变化，请重新读取。")
-                    indices = opts.selection(session.info["times"])
+                    indices = opts.selection(expected["times"])
                     send("checked", preflight(opts, indices))
                 elif action == "run":
-                    result = export(session, session.info, opts, payload["overwrite"],
+                    result = export(session, expected, opts, payload["overwrite"],
                                     cancel, send, recover)
+                    if result["errors"]:
+                        release_session()
                     send("result", result)
                     if cancel.is_set():
                         break
             except Exception as exc:
+                release_session()
                 send("error", str(exc))
     except (EOFError, BrokenPipeError):
         pass
